@@ -11,6 +11,7 @@ Columns
 
 The read counts add up:
   reads_raw_input             = all reads_* reject rows of 2_extraction
+                                (not reads_reverse_complemented: --do_rc, those pairs are kept)
                                 + reads_dropped_barcode_clustering + reads_in_barcode_clustering
   reads_in_barcode_clustering = reads_dropped_target_clustering + reads_in_target_clustering
   reads_in_target_clustering  = reads_barcodes_low_coverage + reads_barcodes_ambiguous
@@ -108,6 +109,11 @@ def extraction_stats(ingest_stats, raw_stats):
         rejects = sorted(ingest_stats["rejects"], key=lambda r: not r[0].startswith("target_"))
         rows += [Stat("2_extraction", reject_stat_name(key), n, description, True)
                  for key, n, description in rejects]
+        if "rc_read_pairs" in ingest_stats:
+            rows.append(Stat("2_extraction", "reads_reverse_complemented",
+                             ingest_stats["rc_read_pairs"],
+                             "read pairs extracted from the reverse complement of both reads "
+                             "(--do_rc; kept, not a reject)", True))
     # step2 : distinct raw sequences and pairs (raw_barcode_target_pairs: runs from v>= this one)
     step = "2_extraction"
     rows += [Stat(step, "num_raw_barcodes", raw_stats["raw_barcodes"],

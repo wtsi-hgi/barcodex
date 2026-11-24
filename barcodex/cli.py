@@ -12,7 +12,6 @@ from datetime import datetime
 
 from . import __version__
 from .common import default_mem_gb, default_threads, log
-from .constants import MAX_TARGET_LEN
 from .extract import METHODS, spec_from_args, validate_spec
 
 # file that collects the command of every run
@@ -33,7 +32,9 @@ def add_extraction_options(group, role):
     group.add_argument(f"--{role}_len",          type = int, default = 0,    help = "method pos: length (0 = to the end of the read)")
     group.add_argument(f"--{role}_up",           type = str, default = None, help = "method flank: upstream flanking sequence")
     group.add_argument(f"--{role}_down",         type = str, default = None, help = "method flank: downstream flanking sequence")
-    group.add_argument(f"--{role}_min_len",      type = int, default = 0,    help = f"reject {role}s shorter than this (0 = off)")
+    group.add_argument(f"--{role}_min_len",      type = int, default = None, help = f"reject {role}s shorter than this (not set = no minimum)")
+    if role == "target":
+        group.add_argument(f"--{role}_max_len",  type = int, default = None, help = f"reject {role}s longer than this (not set = no maximum)")
     group.add_argument(f"--{role}_allowed_lens", type = str, default = None, help = f"keep only {role}s of lengths, e.g. '19,20,21'")
 
 
@@ -61,6 +62,10 @@ def parse_args(argv = None):
     ap.add_argument("--flank_mismatch", type = int, default = 2,
                                         help = "the max mismatches allowed in the flanking sequences "
                                                "when using the flank method")
+    ap.add_argument("--do_rc",          action = "store_true",
+                                        help = "read pairs whose barcode and target are not both found on the forward strand "
+                                               "are searched again with BOTH reads reverse-complemented "
+                                               "(e.g. PacBio reads of either strand)")
 
     g = ap.add_argument_group("barcode extraction")
     add_extraction_options(g, "barcode")
@@ -147,8 +152,7 @@ def validate_args(args):
     # step2 : extraction options of both roles
     for role in ("barcode", "target"):
         try:
-            max_len = MAX_TARGET_LEN if role == "target" else 0
-            errors += validate_spec(spec_from_args(args, role, True, max_len))
+            errors += validate_spec(spec_from_args(args, role, True))
         except ValueError as e:
             errors.append(f"--{role}_allowed_lens: {e}")
     if args.min_purity_reads < 1:

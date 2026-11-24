@@ -14,7 +14,6 @@ import unittest
 from helpers import TempDirTestCase, make_args, read_parquet, write_fastq
 from barcodex.common import meta_path
 from barcodex.compaction import Compactor, CorruptOutput, compaction_sql
-from barcodex.constants import TARGET_MASK_BITS
 from barcodex.extract import ExtractSpec, SequenceExtractor
 from barcodex.fastq import peek_read_len, reader_proc
 from barcodex.ingest import (flush_part, ingest_chunk, make_lowq_table, make_sequence_tables,
@@ -100,7 +99,7 @@ class TestIngestChunk(unittest.TestCase):
         value = agg[b"CCATGG\tACGT"]
         self.assertEqual(list(agg), [b"CCATGG\tACGT"])
         self.assertEqual(value & 0xFFFFFFFF, 3)
-        self.assertEqual(value >> (32 + TARGET_MASK_BITS), 0)
+        self.assertEqual((value >> 32) & ((1 << 64) - 1), 0)        # barcode mask (low 64 bits)
 
     def test_low_quality_masks_are_anded(self):
         # target base 2 is low quality in both reads, base 0 only in the first one
@@ -108,7 +107,7 @@ class TestIngestChunk(unittest.TestCase):
                           ExtractSpec("barcode"), ExtractSpec("target"), use_qual=True)
         value = agg[b"AC\tACGT"]
         self.assertEqual(value & 0xFFFFFFFF, 2)                       # count
-        mask = (value >> 32) & ((1 << TARGET_MASK_BITS) - 1)
+        mask = value >> (32 + 64)                                     # target mask above the barcode mask
         self.assertEqual(mask, 0b0010)                                # only base 2 (of 4)
 
 
@@ -121,8 +120,8 @@ class TestPartsAndCompaction(TempDirTestCase):
         os.makedirs(tuples)
         abort = threading.Event()
         # the same pair in two parts: counts add up, masks are AND-ed
-        flush_part({b"AAAA\tGGGG": (0b0110 << 32) | 2}, parts, 0, 0, 0, abort)
-        flush_part({b"AAAA\tGGGG": (0b0011 << 32) | 3, b"CCCC\tTTTT": 1}, parts, 1, 0, 0, abort)
+        flush_part({b"AAAA\tGGGG": (0b0110 << 96) | 2}, parts, 0, 0, 0, abort)
+        flush_part({b"AAAA\tGGGG": (0b0011 << 96) | 3, b"CCCC\tTTTT": 1}, parts, 1, 0, 0, abort)
         self.assertEqual(len(glob.glob(parts + "/*.tsv.gz")), 2)
         compactor = Compactor(self.tmp, 1, 1, batch=10, fanout=10)
         compactor.finish()

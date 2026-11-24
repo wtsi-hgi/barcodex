@@ -98,7 +98,10 @@ target between flanks, and `--method flank none` uses the whole target read.
 
 Filters, for any method:
 
-* `--*_min_len N` rejects shorter sequences, for example `--target_min_len 170`.
+* `--*_min_len N` rejects shorter sequences, for example `--target_min_len 170`. Not set (the
+  default) = no minimum.
+* `--target_max_len N` rejects longer targets (`target_too_long`). Not set (the default) = no
+  maximum: targets of any length are kept, for example 500-1000 bp inserts in PacBio reads.
 * `--*_allowed_lens 19,20,21` (or `19-21`) keeps only these lengths.
 * `--barcode_temp NNNNATNN...` applies to barcodes only. The barcode must have the template length,
   and its fixed (non-N) bases may differ in at most `--barcode_temp_mismatch` positions
@@ -108,11 +111,24 @@ Filters, for any method:
   it is counted with the error-free barcode already in S1. Most barcodes match the template
   exactly and are passed through after one regex match; only the others are rebuilt (0.4 µs per
   barcode, 7x faster than a per-base loop over the whole barcode, same result).
-* Targets longer than 255 bp are rejected (`target_too_long`). This is the width of the target
-  quality mask.
 
 With the flank method, use one of these filters for barcodes. Very short barcodes stop S2 with
 "barcodes too short".
+
+Reads of either strand (`--do_rc`):
+
+* Without `--do_rc` the barcode and the target are searched on the forward strand only.
+* With `--do_rc`, a read pair that fails on the forward strand (any extraction or filter reject)
+  is tried again with BOTH reads reverse-complemented (sequences and qualities). A pair that
+  passes on the forward strand is never reverse-complemented. The barcode and the target always
+  come from the same strand: a forward barcode is never combined with a reverse-complemented
+  target, or the other way round.
+* If both orientations fail, the pair is counted under the reject reason of the orientation that
+  got further in the check order.
+* The stats file reports the pairs found on the reverse complement as
+  `reads_reverse_complemented` (kept pairs, not a reject row).
+* Use it for reads that come from either strand, for example PacBio HiFi reads, where the barcode
+  and the target are in the same read (`--barcode_read` and `--target_read` are the same file).
 
 Clustering uses the base qualities of the extracted sequences. To turn this off, set
 `--barcode_max_lowq 0` or `--target_max_lowq 0`.
@@ -260,7 +276,7 @@ All rows:
     \+ `reads_final_effective` + the reads of resolved barcodes that support a minor target
 * Reject rows appear only for the reasons that the chosen settings can produce:
   `*_upstream_not_found`, `*_downstream_not_found`, `*_missing` (empty sequence),
-  `barcode_read_too_short` (pos method), `target_too_long` (> 255 bp),
+  `barcode_read_too_short` (pos method), `target_too_long` (`--target_max_len`),
   `*_incorrect_length` (`--*_min_len`), `*_length_not_allowed` (`--*_allowed_lens`) and
   `*_incorrect_template` (`--barcode_temp`).
 * Each rejected pair is counted once, under the first reason that applies. The checks run in the

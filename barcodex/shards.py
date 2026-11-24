@@ -6,6 +6,7 @@ import os
 import shutil
 
 from .common import log, log_sub, open_duckdb, sql_str
+from .compaction import TMX_AND
 
 # ---- stage driver -----------------------------------------------------
 
@@ -39,6 +40,7 @@ def stage_shards(args, work, threads, mem_gb, n_shards):
             SELECT m.centre AS centre, t.target AS target, SUM(t.cnt)::UBIGINT AS cnt,
                    bit_and(t.tm0) AS tm0, bit_and(t.tm1) AS tm1,
                    bit_and(t.tm2) AS tm2, bit_and(t.tm3) AS tm3,
+                   {TMX_AND.format(c='t.tmx')} AS tmx,
                    (hash(m.centre) % {n_shards})::INTEGER AS shard
             FROM read_parquet({tuples}) t
             JOIN (SELECT md5_number(barcode) AS bk, centre FROM read_parquet({bcmap})) m

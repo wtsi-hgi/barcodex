@@ -24,7 +24,7 @@ def cluster(rows):
     """run_groups on (centre, target, cnt, tm0) rows; returns the output lines as field lists."""
     init_s4_worker({"max_parents": 200, "max_dp_group": 1000})
     out = io.StringIO()
-    run_groups([(c, t, n, m, 0, 0, 0) for c, t, n, m in rows], out, None, None, PARAMS)
+    run_groups([(c, t, n, m, 0, 0, 0, None) for c, t, n, m in rows], out, None, None, PARAMS)
     return [line.split("\t") for line in out.getvalue().splitlines()]
 
 
@@ -83,7 +83,8 @@ class TestStageTargets(TempDirTestCase):
         import duckdb
         con = duckdb.connect()
         con.execute("COPY (SELECT col0 AS centre, col1 AS target, col2::UBIGINT AS cnt, "
-                    "0::UBIGINT AS tm0, 0::UBIGINT AS tm1, 0::UBIGINT AS tm2, 0::UBIGINT AS tm3 "
+                    "0::UBIGINT AS tm0, 0::UBIGINT AS tm1, 0::UBIGINT AS tm2, 0::UBIGINT AS tm3, "
+                    "NULL::VARCHAR AS tmx "
                     "FROM (VALUES ('BC1', '%s', 50), ('BC1', '%s', 3))) "
                     "TO '%s/shards/shard=0/data.parquet' (FORMAT PARQUET)"
                     % (TARGET, VARIANT, work))

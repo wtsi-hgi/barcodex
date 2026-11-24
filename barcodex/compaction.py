@@ -19,7 +19,11 @@ COMPACT_ATTEMPTS = 3
 # Column layout of the text parts (must match flush_part).
 PART_COLUMNS = ("{'barcode':'VARCHAR','target':'VARCHAR','cnt':'UBIGINT',"
                 "'tm0':'UBIGINT','tm1':'UBIGINT','tm2':'UBIGINT','tm3':'UBIGINT',"
-                "'bm':'UBIGINT'}")
+                "'bm':'UBIGINT','tmx':'VARCHAR'}")
+
+# AND of the extra target mask bits (targets > 256 bp, see ingest.flush_part) as a '0'/'1' string:
+# NULL means 'all bits 0', so the result is NULL as soon as one merged row is NULL.
+TMX_AND = "CASE WHEN COUNT({c}) = COUNT(*) THEN bit_and({c}::BIT)::VARCHAR END"
 
 def compaction_sql(part_files, parquet_files, out_file):
     """
@@ -54,7 +58,8 @@ def compaction_sql(part_files, parquet_files, out_file):
         "bit_and(tm1) AS tm1, "
         "bit_and(tm2) AS tm2, "
         "bit_and(tm3) AS tm3, "
-        "bit_and(bm) AS bm "
+        "bit_and(bm) AS bm, "
+        f"{TMX_AND.format(c='tmx')} AS tmx "
         f"FROM ({union}) "
         "GROUP BY barcode, target) "
         f"TO {sql_str(out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)"

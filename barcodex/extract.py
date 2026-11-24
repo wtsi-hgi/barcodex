@@ -18,8 +18,9 @@ Three methods, chosen independently for the barcode and the target with
          Hamming window accepts it with 1-2 mismatches and the sequence comes out shifted.)
 
 Optional filters, applied after the extraction:
-  max_len            hard limit set by the code (targets: 255 bp, the width of the quality mask)
-  --*_min_len        reject sequences shorter than this (e.g. --target_min_len 170)
+  --target_max_len   reject targets longer than this (not set = no maximum)
+  --*_min_len        reject sequences shorter than this (e.g. --target_min_len 170; not set = no
+                     minimum)
   --*_allowed_lens   keep only sequences of these lengths, e.g. "19,20,21" or "18-22"
   --barcode_temp     barcode template, e.g. NNNNATNNNNATNN: the barcode must have the template
                      length and match its fixed (non-N) bases with <= --barcode_temp_mismatch
@@ -56,8 +57,8 @@ class ExtractSpec:
             -- up: str: flank method: upstream flanking sequence
             -- down: str: flank method: downstream flanking sequence
             -- flank_mismatch: int: flank method: max edits per flank
-            -- max_len: int: reject longer sequences (0 = off; set by the code, not an option)
-            -- min_len: int: reject shorter sequences (0 = off)
+            -- max_len: int: reject longer sequences (0 = off; --target_max_len)
+            -- min_len: int: reject shorter sequences (0 = off; --*_min_len)
             -- allowed_lens: frozenset[int]: accepted lengths (empty = any length)
             -- template: str: template of A/C/G/T/N ('' = off)
             -- template_mismatch: int: max mismatches at the fixed bases of the template
@@ -102,14 +103,14 @@ def parse_allowed_lens(text):
     return frozenset(lengths)
 
 
-def spec_from_args(args, role, require_full_len, max_len=0):
+def spec_from_args(args, role, require_full_len):
     """
     Build the ExtractSpec of one role from the command line (--method and --<role>_* options).
+    Length options that are not set (None) become 0 = no filter.
     Parameters:
             -- args: argparse.Namespace: parsed command line (args.method = [barcode, target])
             -- role: str: 'barcode' or 'target'
             -- require_full_len: bool: pos method rejects reads shorter than start + length
-            -- max_len: int: reject longer sequences (0 = off)
     Returns:
             -- ExtractSpec: settings of this role
     """
@@ -128,8 +129,8 @@ def spec_from_args(args, role, require_full_len, max_len=0):
                        require_full_len=require_full_len,
                        up=(opt("up") or "").upper(), down=(opt("down") or "").upper(),
                        flank_mismatch=args.flank_mismatch,
-                       max_len=max_len,
-                       min_len=opt("min_len"),
+                       max_len=opt("max_len") or 0,
+                       min_len=opt("min_len") or 0,
                        allowed_lens=parse_allowed_lens(opt("allowed_lens")),
                        template=(opt("temp") or "").upper(),
                        template_mismatch=opt("temp_mismatch", 0))
@@ -159,6 +160,7 @@ def validate_spec(spec):
     for name, value in ((f"--{role}_start", spec.start), (f"--{role}_len", spec.length),
                         ("--flank_mismatch", spec.flank_mismatch),
                         (f"--{role}_min_len", spec.min_len),
+                        (f"--{role}_max_len", spec.max_len),
                         (f"--{role}_temp_mismatch", spec.template_mismatch)):
         if value < 0:
             errors.append(f"{name} must be >= 0")
@@ -169,7 +171,7 @@ def validate_spec(spec):
             errors.append(f"--flank_mismatch must be smaller than the length of --{role}_{name}")
     # step3 : length filters must leave something to keep
     if spec.max_len and spec.min_len > spec.max_len:
-        errors.append(f"--{role}_min_len is longer than the {spec.max_len} bp limit")
+        errors.append(f"--{role}_min_len is larger than --{role}_max_len")
     if spec.allowed_lens and spec.min_len and max(spec.allowed_lens) < spec.min_len:
         errors.append(f"--{role}_allowed_lens and --{role}_min_len exclude every length")
     # step4 : template: A/C/G/T/N only, its length must pass the length filters
@@ -240,7 +242,7 @@ def reject_reasons(spec, stage):
         reasons.append(("empty", f"empty {role} (read too short, or flanks adjacent)"))
     else:
         if spec.max_len:
-            reasons.append(("too_long", f"{role} longer than {spec.max_len} bp"))
+            reasons.append(("too_long", f"{role} longer than --{role}_max_len {spec.max_len}"))
         if spec.min_len:
             reasons.append(("below_min_len", f"{role} shorter than --{role}_min_len {spec.min_len}"))
         if spec.allowed_lens:

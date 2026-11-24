@@ -68,9 +68,21 @@ class TestOptions(unittest.TestCase):
         self.assertIn("--barcode_temp may only contain", message)
         self.assertIn("--target_min_len must be >= 0", message)
 
-    def test_target_min_len_above_mask_limit(self):
-        message = error_of(args_for("--method", "none", "none", "--target_min_len", "300"))
-        self.assertIn("255 bp limit", message)
+    def test_target_min_len_above_max_len(self):
+        message = error_of(args_for("--method", "none", "none", "--target_min_len", "300",
+                                    "--target_max_len", "200"))
+        self.assertIn("--target_min_len is larger than --target_max_len", message)
+
+    def test_length_filters_default_to_none(self):
+        args = parse_args(["--out", "x"])
+        self.assertIsNone(args.target_min_len)
+        self.assertIsNone(args.target_max_len)
+        self.assertFalse(args.do_rc)
+
+    def test_long_target_lengths_are_valid(self):
+        # no 255 bp limit any more
+        validate_args(args_for("--method", "none", "none", "--target_min_len", "300",
+                               "--target_max_len", "5000"))
 
     def test_no_short_options(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

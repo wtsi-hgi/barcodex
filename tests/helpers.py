@@ -15,7 +15,7 @@ from barcodex.cli import parse_args  # noqa: E402
 from barcodex.common import open_duckdb, sql_str  # noqa: E402
 
 # column layout of the S1 tuple store (see compaction.PART_COLUMNS)
-TUPLE_COLUMNS = ("barcode", "target", "cnt", "tm0", "tm1", "tm2", "tm3", "bm")
+TUPLE_COLUMNS = ("barcode", "target", "cnt", "tm0", "tm1", "tm2", "tm3", "bm", "tmx")
 
 
 def make_args(out, **overrides):
@@ -56,7 +56,7 @@ def write_tuples(path, rows):
     Parameters:
             -- path: str: output file
             -- rows: list[tuple]: (barcode, target, cnt) or (barcode, target, cnt, tm0, tm1, tm2,
-               tm3, bm); missing masks are 0
+               tm3, bm); missing masks are 0, tmx is NULL
     Returns:
             -- str: path
     """
@@ -67,7 +67,8 @@ def write_tuples(path, rows):
             (list(r[2:]) + [0] * 6)[:6])) for r in rows)
     con.execute("COPY (SELECT col0::VARCHAR AS barcode, col1::VARCHAR AS target, "
                 "col2::UBIGINT AS cnt, col3::UBIGINT AS tm0, col4::UBIGINT AS tm1, "
-                "col5::UBIGINT AS tm2, col6::UBIGINT AS tm3, col7::UBIGINT AS bm "
+                "col5::UBIGINT AS tm2, col6::UBIGINT AS tm3, col7::UBIGINT AS bm, "
+                "NULL::VARCHAR AS tmx "
                 "FROM (VALUES %s)) TO %s (FORMAT PARQUET)" % (values, sql_str(path)))
     con.close()
     return path

@@ -4,7 +4,9 @@ S1 ingest: FASTQ -> compacted Parquet tuple store  <work>/tuples/t*.parquet.
 Reader processes (one per FASTQ role, see fastq.py) cut the files into chunks and deal them
 round-robin to parse workers.  Each worker extracts the barcode and the target of every read
 pair (see extract.py), aggregates (barcode, target) -> count (+ AND of the low-quality masks of
-barcode and target) in a BOUNDED dict (--agg_entries) and flushes it as a small gz part.  A
+barcode and target) in a BOUNDED dict (--agg_entries) and flushes it as a small gz part.
+With --do_rc a read pair that fails on the forward strand is tried again with BOTH reads
+reverse-complemented (never only one of them).  A
 background compactor (compaction.py) merges the parts into zstd Parquet, de-duplicating as it
 goes.  The reject counters of the extraction are saved to <out>.meta/ingest_stats.json.
 """
@@ -20,8 +22,7 @@ import traceback
 
 from .common import dir_gb, log, log_sub, meta_path
 from .compaction import Compactor
-from .constants import (MASK32, MASK64, MAX_QUAL_BARCODE_LEN, MAX_TARGET_LEN, QUEUE_DEPTH,
-                        TARGET_MASK_BITS)
+from .constants import MASK32, MASK64, MAX_QUAL_BARCODE_LEN, QUEUE_DEPTH, TARGET_MASK_BITS
 from .extract import SequenceExtractor, max_length, reject_reason_order, spec_from_args
 from .fastq import peek_read_len, reader_proc
 
@@ -51,6 +52,21 @@ def make_sequence_tables():
     return bytes(to_acgt), bytes(nonacgt)
 
 
+def make_complement_table():
+    """
+    Byte translation table for the reverse complement: A<->T, C<->G (upper and lower case);
+    every other byte (N, ...) is kept.
+    Parameters:
+            -- None: no parameters
+    Returns:
+            -- bytes: table of length 256 for bytes.translate
+    """
+    return bytes.maketrans(b"ACGTacgt", b"TGCAtgca")
+
+
+COMPLEMENT = make_complement_table()
+
+
 def make_lowq_table(phred_offset, min_qual):
     """
     Byte translation table for quality strings: '1' where Phred < min_qual, else '0'.
@@ -67,7 +83,7 @@ def make_lowq_table(phred_offset, min_qual):
     return bytes(table)
 
 
-def ingest_chunk(barcode_chunk, target_chunk, cfg, agg, tables, extractors, rejects):
+def ingest_chunk(barcode_chunk, target_chunk, cfg, agg, tables, extractors, rejects, info=None):
     """
     Parse one pair of FASTQ chunks into the aggregation dict.
     The barcode and the target are cut out of their reads by the extractors (whole read, fixed
@@ -75,17 +91,24 @@ def ingest_chunk(barcode_chunk, target_chunk, cfg, agg, tables, extractors, reje
     mismatching fixed bases of a passing barcode are corrected to the template.  A read
     pair is rejected when a check fails; only the first reason is counted in `rejects`, in the
     order target extraction, barcode extraction, target filters, barcode filters.
+    --do_rc (cfg['do_rc']): a read pair that is rejected on the forward strand is tried again with
+    BOTH reads reverse-complemented (sequences and qualities), so the barcode and the target always
+    come from the same strand.  If the reverse complement passes it is used (and counted in
+    info['rc_read_pairs']); if it fails too, the reason of the orientation that got further in the
+    check order is counted.
     Duplicate (barcode, target) pairs merge with count += 1 and mask &= new_mask, so a base stays
     'low quality' only if it was low in every duplicate.  A mask bit is 1 where the base is low
-    quality or not ACGT; the first base of a sequence is the most significant bit.
+    quality or not ACGT; the first base of a sequence is the most significant bit.  The combined
+    mask is (target mask << 64) | barcode mask (the barcode mask has <= 32 bits).
     Parameters:
             -- barcode_chunk: bytes: FASTQ records of the barcode read (4 lines per record)
             -- target_chunk: bytes: FASTQ records of the target read, same record order
-            -- cfg: dict: quality switches (built in stage_ingest)
+            -- cfg: dict: quality switches and do_rc / reject_rank (built in stage_ingest)
             -- agg: dict: aggregation dict updated in place, key = b'barcode<TAB>target'
             -- tables: tuple: (to_acgt, nonacgt, target_lowq, barcode_lowq) translation tables
             -- extractors: tuple: (barcode SequenceExtractor, target SequenceExtractor)
             -- rejects: dict: reject key -> read pairs, updated in place
+            -- info: dict or None: other counters, updated in place ('rc_read_pairs')
     Returns:
             -- int: number of read pairs in this chunk
     """
@@ -93,10 +116,34 @@ def ingest_chunk(barcode_chunk, target_chunk, cfg, agg, tables, extractors, reje
     use_target_qual = cfg["use_target_qual"]
     use_barcode_qual = cfg["use_barcode_qual"]
     use_mask = use_target_qual or use_barcode_qual
+    do_rc = cfg.get("do_rc", False)
+    reject_rank = cfg.get("reject_rank", {})
+    n_rc = 0
     to_acgt, nonacgt, target_lowq, barcode_lowq = tables
     span_barcode, check_barcode = extractors[0].span, extractors[0].check
     fix_barcode = extractors[0].fix if extractors[0].template_exact is not None else None
     span_target, check_target = extractors[1].span, extractors[1].check
+
+    def locate_pair(barcode_full, target_full):
+        """
+        Extract and filter the target, then the barcode, of one read pair in one orientation.
+        Parameters:
+                -- barcode_full: bytes: barcode read (upper case)
+                -- target_full: bytes: target read (upper case)
+        Returns:
+                -- tuple or str: (bc_start, bc_end, tg_start, tg_end), or the first reject key
+        """
+        target_span = span_target(target_full)
+        if target_span.__class__ is str:
+            return target_span
+        barcode_span = span_barcode(barcode_full)
+        if barcode_span.__class__ is str:
+            return barcode_span
+        reason = (check_target(target_full, target_span[0], target_span[1])
+                  or check_barcode(barcode_full, barcode_span[0], barcode_span[1]))
+        if reason is not None:
+            return reason
+        return barcode_span[0], barcode_span[1], target_span[0], target_span[1]
 
     # step2 : split both chunks into lines and pick the (upper-case) sequence / quality lines
     # FASTQ record = 4 lines: header, sequence, '+', quality.
@@ -111,28 +158,30 @@ def ingest_chunk(barcode_chunk, target_chunk, cfg, agg, tables, extractors, reje
     get = agg.get
     for barcode_full, barcode_qual, target_full, target_qual in zip(
             barcode_seqs, barcode_quals, target_seqs, target_quals):
-        #      |----   substep extract the target, then the barcode; count the first reject reason
-        target_span = span_target(target_full)
-        if target_span.__class__ is str:
-            rejects[target_span] = rejects.get(target_span, 0) + 1
+        #      |----   substep extract + filter the target, then the barcode, on the forward strand
+        found = locate_pair(barcode_full, target_full)
+        #      |----   substep --do_rc: forward failed -> BOTH reads reverse-complemented, never only one
+        if found.__class__ is str and do_rc:
+            barcode_rc = barcode_full.translate(COMPLEMENT)[::-1]
+            target_rc = (barcode_rc if target_full is barcode_full
+                         else target_full.translate(COMPLEMENT)[::-1])
+            found_rc = locate_pair(barcode_rc, target_rc)
+            if found_rc.__class__ is not str:
+                found = found_rc
+                barcode_full, target_full = barcode_rc, target_rc
+                barcode_qual, target_qual = barcode_qual[::-1], target_qual[::-1]
+                n_rc += 1
+            elif reject_rank.get(found_rc, -1) > reject_rank.get(found, -1):
+                found = found_rc                    # count the orientation that got further
+        if found.__class__ is str:
+            rejects[found] = rejects.get(found, 0) + 1
             continue
-        barcode_span = span_barcode(barcode_full)
-        if barcode_span.__class__ is str:
-            rejects[barcode_span] = rejects.get(barcode_span, 0) + 1
-            continue
-        #      |----   substep filter the target, then the barcode (length, template)
-        tg_start, tg_end = target_span
-        bc_start, bc_end = barcode_span
-        reason = (check_target(target_full, tg_start, tg_end)
-                  or check_barcode(barcode_full, bc_start, bc_end))
-        if reason is not None:
-            rejects[reason] = rejects.get(reason, 0) + 1
-            continue
+        bc_start, bc_end, tg_start, tg_end = found
         barcode = barcode_full[bc_start:bc_end]
         if fix_barcode is not None:                 # --barcode_temp: fixed bases -> template
             barcode = fix_barcode(barcode)
         target = target_full[tg_start:tg_end]
-        #      |----   substep quality-aware barcodes > 32 bp do not fit the mask (targets > 255 bp: see check)
+        #      |----   substep quality-aware barcodes > 32 bp do not fit the mask
         if use_barcode_qual and bc_end - bc_start > MAX_QUAL_BARCODE_LEN:
             raise RuntimeError(f"barcode longer than {MAX_QUAL_BARCODE_LEN} bp: "
                                "quality-aware barcode clustering is not possible; "
@@ -145,21 +194,23 @@ def ingest_chunk(barcode_chunk, target_chunk, cfg, agg, tables, extractors, reje
             agg[key] = 1 if old is None else old + 1
             continue
 
-        #      |----   substep build the low-quality mask: target bits | (barcode bits << TARGET_MASK_BITS)
+        #      |----   substep build the low-quality mask: (target bits << 64) | barcode bits
         # Low-quality mask of this read: quality below threshold OR base is not ACGT.
         mask = 0
         if use_target_qual:
             mask = (int(target_qual[tg_start:tg_end].translate(target_lowq), 2)
-                    | int(target.translate(nonacgt), 2))
+                    | int(target.translate(nonacgt), 2)) << 64
         if use_barcode_qual:
             mask |= (int(barcode_qual[bc_start:bc_end].translate(barcode_lowq), 2)
-                     | int(barcode.translate(nonacgt), 2)) << TARGET_MASK_BITS
+                     | int(barcode.translate(nonacgt), 2))
         #      |----   substep first time: store (mask << 32) | 1;  duplicate: AND the masks and add one to the count
         if old is None:
             agg[key] = (mask << 32) | 1
         else:                                               # AND the masks, add one to the count
             agg[key] = ((((old >> 32) & mask) << 32) | ((old & MASK32) + 1))
-    # step4 : report the number of read pairs
+    # step4 : report the number of read pairs (and the reverse-complemented ones)
+    if info is not None and n_rc:
+        info["rc_read_pairs"] = info.get("rc_read_pairs", 0) + n_rc
     return len(barcode_seqs)
 
 
@@ -178,9 +229,11 @@ def count_parts(parts_dir):
 
 def flush_part(agg, parts_dir, worker_id, part_no, max_parts, abort):
     """
-    Write the aggregation dict to one gz part file (8 columns) and empty it.
-    Columns: barcode, target, cnt, tm0..tm3 (target low-quality mask as four 64-bit words) and
-    bm (barcode low-quality mask).  Waits while too many parts are queued (back-pressure on the
+    Write the aggregation dict to one gz part file (9 columns) and empty it.
+    Columns: barcode, target, cnt, tm0..tm3 (the low 256 bits of the target low-quality mask =
+    its last 256 bases, as four 64-bit words), bm (barcode low-quality mask) and tmx (targets
+    longer than 256 bp: the mask bits of the first len - 256 bases as a '0'/'1' string of exactly
+    len - 256 characters; empty (NULL) = all these bits are 0, always for targets <= 256 bp).  Waits while too many parts are queued (back-pressure on the
     compactor, so the scratch disk cannot explode).  The file is published atomically.
     Parameters:
             -- agg: dict: key = b'barcode<TAB>target', value = (mask << 32) | count; emptied afterwards
@@ -198,20 +251,25 @@ def flush_part(agg, parts_dir, worker_id, part_no, max_parts, abort):
             return
         time.sleep(2)
     # step2 : write the dictionary as a gz text part, 20000 lines per write
-    #      |----   substep value = (mask << 32) | count  ->  count, target mask (four 64-bit words), barcode mask
+    #      |----   substep value = (((target mask << 64) | barcode mask) << 32) | count
+    #      |----   substep  ->  count, target mask (four 64-bit words + extra bits), barcode mask
     name = f"{parts_dir}/w{worker_id:03d}_{part_no:06d}"
-    target_mask_all = (1 << TARGET_MASK_BITS) - 1
     with gzip.open(name + ".tmp", "wb", 1) as fo:
         lines = []
         for key, value in agg.items():
             mask = value >> 32
-            target_mask = mask & target_mask_all
-            barcode_mask = mask >> TARGET_MASK_BITS
-            lines.append(b"%s\t%d\t%d\t%d\t%d\t%d\t%d" % (
+            barcode_mask = mask & MASK64
+            target_mask = mask >> 64
+            extra_bits = target_mask >> TARGET_MASK_BITS
+            extra = b""                             # empty = NULL = all extra bits 0
+            if extra_bits:
+                n_extra = len(key) - key.index(b"\t") - 1 - TARGET_MASK_BITS
+                extra = format(extra_bits, f"0{n_extra}b").encode()
+            lines.append(b"%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s" % (
                 key, value & MASK32,
                 target_mask & MASK64, (target_mask >> 64) & MASK64,
                 (target_mask >> 128) & MASK64, (target_mask >> 192) & MASK64,
-                barcode_mask))
+                barcode_mask, extra))
             if len(lines) >= 20000:
                 fo.write(b"\n".join(lines))
                 fo.write(b"\n")
@@ -235,7 +293,7 @@ def ingest_worker(worker_id, barcode_queue, target_queue, result_queue, progress
             -- worker_id: int: worker number
             -- barcode_queue: multiprocessing queue: chunks of the barcode read
             -- target_queue: multiprocessing queue: chunks of the target read
-            -- result_queue: multiprocessing queue: receives ('done', id, n_reads, rejects) or
+            -- result_queue: multiprocessing queue: receives ('done', id, n_reads, rejects, info) or
                ('error', ...)
             -- progress: multiprocessing.Array: reads parsed so far per worker (for the progress log)
             -- cfg: dict: settings built in stage_ingest
@@ -251,6 +309,7 @@ def ingest_worker(worker_id, barcode_queue, target_queue, result_queue, progress
             make_lowq_table(cfg["phred_offset"], cfg["barcode_min_qual"]))
         agg = {}
         rejects = {}
+        info = {}
         cap, parts_dir, max_parts = cfg["cap"], cfg["parts_dir"], cfg["max_parts"]
         n_read = part_no = 0
         # step2 : consume chunk pairs until both queues deliver the end marker
@@ -267,7 +326,7 @@ def ingest_worker(worker_id, barcode_queue, target_queue, result_queue, progress
                 raise RuntimeError("barcode/target read files differ in read number")
             #      |----   substep parse the chunk pair and aggregate it
             n_read += ingest_chunk(barcode_item[1], target_item[1], cfg, agg, tables,
-                                   extractors, rejects)
+                                   extractors, rejects, info)
             del barcode_item, target_item
             progress[worker_id] = n_read
             #      |----   substep write a part file when the bounded dictionary is full
@@ -277,7 +336,7 @@ def ingest_worker(worker_id, barcode_queue, target_queue, result_queue, progress
         # step3 : flush the remainder and report the totals to the supervisor
         if agg:
             flush_part(agg, parts_dir, worker_id, part_no, 0, abort)
-        result_queue.put(("done", worker_id, n_read, rejects))
+        result_queue.put(("done", worker_id, n_read, rejects, info))
     except BaseException:
         result_queue.put(("error", f"worker {worker_id}", traceback.format_exc()))
 
@@ -326,6 +385,8 @@ def describe_spec(spec):
         text = "none: whole read"
     if spec.min_len:
         text += f", length >= {spec.min_len}"
+    if spec.max_len:
+        text += f", length <= {spec.max_len}"
     if spec.allowed_lens:
         text += f", lengths {min(spec.allowed_lens)}-{max(spec.allowed_lens)} only"
     if spec.template:
@@ -333,7 +394,7 @@ def describe_spec(spec):
     return text
 
 
-def write_ingest_stats(args, specs, n_reads, rejects):
+def write_ingest_stats(args, specs, n_reads, rejects, rc_read_pairs=None):
     """
     Save the read-pair counts of the extraction to <out>.meta/ingest_stats.json (read by S5).
     Parameters:
@@ -341,16 +402,21 @@ def write_ingest_stats(args, specs, n_reads, rejects):
             -- specs: tuple: (barcode ExtractSpec, target ExtractSpec)
             -- n_reads: int: read pairs parsed
             -- rejects: dict: reject key -> read pairs
+            -- rc_read_pairs: int or None: read pairs extracted from the reverse complement
+               (--do_rc; None = option not set)
     Returns:
             -- None: nothing
     """
     rows = [(key, rejects.get(key, 0), description)
             for key, description in reject_reason_order(*specs)]
     os.makedirs(meta_path(args), exist_ok=True)
+    content = {"total_read_pairs": n_reads,
+               "extracted_read_pairs": n_reads - sum(rejects.values()),
+               "rejects": rows}
+    if rc_read_pairs is not None:
+        content["rc_read_pairs"] = rc_read_pairs
     with open(meta_path(args, "ingest_stats.json"), "w") as fo:
-        json.dump({"total_read_pairs": n_reads,
-                   "extracted_read_pairs": n_reads - sum(rejects.values()),
-                   "rejects": rows}, fo, indent=1)
+        json.dump(content, fo, indent=1)
 
 
 # ---- stage driver ----------------------------------------------------------
@@ -375,10 +441,9 @@ def stage_ingest(args, work, threads, mem_gb):
     use_pigz = not args.no_pigz
 
     # step1 : extraction settings; decide whether barcode / target qualities are used
-    #      |----   substep pos method: the barcode must be complete, a short target is kept as it is;
-    #      |----   substep targets > MAX_TARGET_LEN do not fit the quality mask and are rejected
+    #      |----   substep pos method: the barcode must be complete, a short target is kept as it is
     barcode_spec = spec_from_args(args, "barcode", require_full_len=True)
-    target_spec = spec_from_args(args, "target", require_full_len=False, max_len=MAX_TARGET_LEN)
+    target_spec = spec_from_args(args, "target", require_full_len=False)
     #      |----   substep read the first record of the barcode FASTQ to learn the read length
     read_len = peek_read_len(args.barcode_read[0], use_pigz)
     barcode_len_max, use_barcode_qual, use_target_qual = decide_quality(args, barcode_spec,
@@ -399,6 +464,9 @@ def stage_ingest(args, work, threads, mem_gb):
     cfg = dict(barcode_spec=barcode_spec, target_spec=target_spec,
                use_target_qual=use_target_qual, use_barcode_qual=use_barcode_qual,
                phred_offset=args.phred_offset,
+               do_rc=args.do_rc,
+               reject_rank={key: rank for rank, (key, _) in
+                            enumerate(reject_reason_order(barcode_spec, target_spec))},
                target_min_qual=args.target_min_qual, barcode_min_qual=args.barcode_min_qual,
                cap=cap, parts_dir=parts_dir, max_parts=max(args.compact_parts * 4, 8))
     barcode_qual_text = "on" if use_barcode_qual else "off"
@@ -408,6 +476,9 @@ def stage_ingest(args, work, threads, mem_gb):
         f"barcode quality {barcode_qual_text}, target quality {target_qual_text})")
     log_sub(f"barcode: {describe_spec(barcode_spec)}")
     log_sub(f"target : {describe_spec(target_spec)}")
+    if args.do_rc:
+        log_sub("--do_rc: read pairs failing on the forward strand are retried with both reads "
+                "reverse-complemented")
 
     # step3 : start the reader / parse-worker processes and the background compactor
     #      |----   substep abort flag, result queue and bounded chunk queues (QUEUE_DEPTH per worker and role)
@@ -450,7 +521,7 @@ def stage_ingest(args, work, threads, mem_gb):
         raise SystemExit(message)
 
     # step4 : supervise: collect results, drive the compaction, watch for crashes, log progress
-    n_done = n_reads = 0
+    n_done = n_reads = n_rc = 0
     rejects = {}
     ingest_start = time.time()
     last_log = time.time()
@@ -467,6 +538,7 @@ def stage_ingest(args, work, threads, mem_gb):
             n_reads += message[2]
             for key, n in message[3].items():
                 rejects[key] = rejects.get(key, 0) + n
+            n_rc += message[4].get("rc_read_pairs", 0)
         try:
             #      |----   substep let the compactor start a new job when it is idle
             compactor.step()
@@ -498,7 +570,10 @@ def stage_ingest(args, work, threads, mem_gb):
             f"tuple store {tuples_gb:.2f} GB")
     for key, n in sorted(rejects.items(), key=lambda kv: -kv[1]):
         log_sub(f"  rejected {key:<30} {n}")
-    write_ingest_stats(args, (barcode_spec, target_spec), n_reads, rejects)
+    if args.do_rc:
+        log_sub(f"  extracted from the reverse complement (--do_rc): {n_rc}")
+    write_ingest_stats(args, (barcode_spec, target_spec), n_reads, rejects,
+                       n_rc if args.do_rc else None)
     #      |----   substep sanity check: the tuple store must not be empty
     if not glob.glob(tuples_dir + "/t*.parquet"):
         raise SystemExit("ERROR: no read pair passed the barcode / target extraction "

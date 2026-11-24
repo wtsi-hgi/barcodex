@@ -8,10 +8,9 @@ COST_SCALE = 1 << 16        # edit cost = hard_edits * COST_SCALE + low_quality_
 MASK32 = 0xFFFFFFFF
 # S1: one 64-bit word of the target low-quality mask (flush_part)
 MASK64 = (1 << 64) - 1
-# S1: width of the target mask inside the combined mask
-TARGET_MASK_BITS = 256      # target low-quality mask width (targets are <= 255 bp)
-# S1: longest accepted target
-MAX_TARGET_LEN = 255
+# S1: target mask bits stored in the four UBIGINT columns tm0..tm3 (the last 256 bases of a
+#     target); the bits of longer targets (their first bases) go to the bit-string column tmx
+TARGET_MASK_BITS = 256
 # S1 + S2: longest barcode that can use quality (2 bits/base in one UBIGINT)
 MAX_QUAL_BARCODE_LEN = 32   # barcode quality masks are packed in one 64-bit word (2 bits/base)
 # S2: shortest pigeonhole seed

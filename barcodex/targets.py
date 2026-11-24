@@ -7,6 +7,7 @@ import glob
 import multiprocessing as mp
 import os
 import shutil
+from array import array
 
 from .common import log, log_sub, meta_path, open_duckdb, sql_str
 from .constants import COST_SCALE
@@ -22,6 +23,37 @@ S4_MEM_PER_SHARD_GB = 3.0
 # Per-process state of the S4 worker pool (filled by init_s4_worker).
 S4_STATE = {}
 
+# Last byte of a packed key that marks a 4-byte length (targets >= LONG_KEY bp).
+LONG_KEY = 255
+
+
+def pack_key(packed, length):
+    """
+    Sequence key = packed sequence + its length.  Targets < 255 bp: one length byte (as before);
+    longer targets: 4 length bytes + the marker byte 255.
+    Parameters:
+            -- packed: bytes: sequence, 2 bits per base
+            -- length: int: number of bases
+    Returns:
+            -- bytes: key (sorts and compares like the sequence)
+    """
+    if length < LONG_KEY:
+        return packed + bytes((length,))
+    return packed + length.to_bytes(4, "big") + bytes((LONG_KEY,))
+
+
+def unpack_key(key):
+    """
+    Inverse of pack_key.
+    Parameters:
+            -- key: bytes: key built by pack_key
+    Returns:
+            -- tuple: (packed sequence bytes, length)
+    """
+    if key[-1] != LONG_KEY:
+        return key[:-1], key[-1]
+    return key[:-5], int.from_bytes(key[-5:-1], "big")
+
 def _align_cost(packed_a, low_pos_a, len_a, packed_b, low_pos_b, len_b, params):
     """
     (hard, low) cost of two variants with a banded alignment (indels allowed).  Unpacks the
@@ -29,10 +61,10 @@ def _align_cost(packed_a, low_pos_a, len_a, packed_b, low_pos_b, len_b, params):
     mate_cost.
     Parameters:
             -- packed_a: bytes: packed sequence A
-            -- low_pos_a: bytes: low-quality positions of A (one byte per position)
+            -- low_pos_a: iterable of int: low-quality positions of A
             -- len_a: int: length of A
             -- packed_b: bytes: packed sequence B
-            -- low_pos_b: bytes: low-quality positions of B
+            -- low_pos_b: iterable of int: low-quality positions of B
             -- len_b: int: length of B
             -- params: tuple: (max_hard, max_low, band, ratio, low_ratio, use_quality)
     Returns:
@@ -65,7 +97,7 @@ def cluster_group(items, params):
     Among valid parents the one with the smallest (hard, low) is taken.  Chains (X -> P -> Q) end
     at their root, which becomes the cluster consensus.
     Parameters:
-            -- items: list: [(count, key = packed_seq + length_byte, low_quality_positions_bytes)]
+            -- items: list: [(count, key = pack_key(packed_seq, length), low_quality_positions)]
             -- params: tuple: (max_hard, max_low, band, ratio, low_ratio, use_quality)
     Returns:
             -- list: [(reads, n_unique_variants, consensus_seq, first_cov, second_cov)], one per target
@@ -87,8 +119,7 @@ def cluster_group(items, params):
     #      |----   substep so that a comparison is a few integer operations
     prepared = []
     for count, key, low_positions in items:
-        length = key[-1]
-        packed = key[:-1]
+        packed, length = unpack_key(key)
         padded_len = (length + 3) & ~3
         low_bits = 0
         if use_quality:
@@ -172,7 +203,7 @@ def run_groups(rows, out_clusters, out_barcode_fq, out_target_fq, params, long_g
     Rows must arrive ORDERED BY centre, so one barcode's rows are adjacent and only one barcode is
     held in memory at a time.
     Parameters:
-            -- rows: iterable of (centre, target_str, cnt, tm0, tm1, tm2, tm3) ordered by centre
+            -- rows: iterable of (centre, target_str, cnt, tm0, tm1, tm2, tm3, tmx) ordered by centre
             -- out_clusters: text file: receives one line per target cluster
             -- out_barcode_fq: text file or None: representative barcode FASTQ
             -- out_target_fq: text file or None: representative target FASTQ
@@ -217,7 +248,7 @@ def run_groups(rows, out_clusters, out_barcode_fq, out_target_fq, params, long_g
     # step2 : stream the rows (ordered by centre) and collect one barcode at a time
     current = None
     items = []
-    for centre, target, count, tm0, tm1, tm2, tm3 in rows:
+    for centre, target, count, tm0, tm1, tm2, tm3, tmx in rows:
         #      |----   substep a new centre starts: cluster and write the previous barcode first
         if centre != current:                       # rows are sorted: new barcode starts here
             if items:
@@ -230,22 +261,25 @@ def run_groups(rows, out_clusters, out_barcode_fq, out_target_fq, params, long_g
             log_sub(f"WARNING: skipped a target with non-ACGT bytes (barcode {centre}, {count} reads): "
                     f"{target_bytes!r}")
             continue
-        #      |----   substep pack the target: 2 bits per base + one length byte
+        #      |----   substep pack the target: 2 bits per base + its length (pack_key)
         length = len(target_bytes)
         # sequence -> integer digits 0..3 -> packed bytes, plus the length as last byte
         digits = target_bytes.translate(BASE_TO_DIGIT)
         pad = (-length) & 3
         if pad:
             digits += b"0" * pad
-        key = int(digits, 4).to_bytes((length + 3) >> 2, "big") + bytes((length,))
-        #      |----   substep low-quality mask (4 x 64 bit words) -> list of low-quality positions
+        key = pack_key(int(digits, 4).to_bytes((length + 3) >> 2, "big"), length)
+        #      |----   substep low-quality mask (4 x 64 bit words + extra bits of targets > 256 bp)
+        #      |----   substep -> low-quality positions
         mask = tm0 | (tm1 << 64) | (tm2 << 128) | (tm3 << 192)
-        positions = bytearray()
+        if tmx:
+            mask |= int(tmx, 2) << 256
+        positions = array("I")
         while mask:
             lowest = mask & -mask
             positions.append(length - lowest.bit_length())
             mask ^= lowest
-        items.append((count, key, bytes(positions)))
+        items.append((count, key, positions))
     # step3 : write the last barcode and return the totals
     if items:
         emit(current, items)
@@ -269,7 +303,7 @@ def shard_rows(shard):
     Parameters:
             -- shard: int: shard number
     Returns:
-            -- generator: yields (centre, target, cnt, tm0, tm1, tm2, tm3) tuples
+            -- generator: yields (centre, target, cnt, tm0, tm1, tm2, tm3, tmx) tuples
     """
     # step1 : locate the shard and open a one-thread DuckDB
     state = S4_STATE
@@ -277,7 +311,7 @@ def shard_rows(shard):
     con = open_duckdb(state["work"], 1, state["s4_mem_gb"], f"s4_{shard}")
     # step2 : ordered scan: all rows of one barcode centre are adjacent
     cursor = con.execute(
-        "SELECT centre, target, cnt, tm0, tm1, tm2, tm3 "
+        "SELECT centre, target, cnt, tm0, tm1, tm2, tm3, tmx "
         f"FROM read_parquet({sql_str(shard_dir + '/*.parquet')}) "
         "ORDER BY centre"
     )
