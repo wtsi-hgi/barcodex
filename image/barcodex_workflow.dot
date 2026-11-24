@@ -1,0 +1,65 @@
+// barcodex workflow.  Regenerate:  dot -Tpng -Gdpi=150 image/barcodex_workflow.dot -o image/barcodex_workflow.png
+digraph barcodex {
+  graph [rankdir=TB, fontname="Helvetica", nodesep=0.35, ranksep=0.35, bgcolor="white", pad=0.3];
+  node  [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#4a5568", penwidth=1.2];
+  edge  [color="#4a5568", fontname="Helvetica", fontsize=9, arrowsize=0.7];
+
+  // inputs
+  bc_fq [label="--barcode_read\nFASTQ(.gz)", shape=note, fillcolor="#e2e8f0"];
+  tg_fq [label="--target_read\nFASTQ(.gz)",  shape=note, fillcolor="#e2e8f0"];
+  { rank=same; bc_fq; tg_fq; }
+
+  // S1
+  subgraph cluster_s1 {
+    label="S1  ingest   (fastq.py · extract.py · ingest.py · compaction.py)"; labeljust=l;
+    style="rounded,filled"; fillcolor="#ebf8ff"; color="#3182ce"; fontname="Helvetica-Bold"; fontsize=11;
+    reader  [label="reader process per role\n(pigz / gzip, --chunk reads)", fillcolor="#ffffff"];
+    extract [label="parse workers (--threads)\nextract barcode + target:  --method none | pos | flank\n(flank = exact match, then edlib infix ≤ --flank_mismatch)", fillcolor="#ffffff"];
+    filt    [label="filters: min / max / allowed lengths,\n--barcode_temp (+ template correction)\n--do_rc: retry failed pairs reverse-complemented", fillcolor="#ffffff"];
+    agg     [label="aggregate (barcode, target) → count\n+ low-quality masks (AND over reads)", fillcolor="#ffffff"];
+    compact [label="gz parts → DuckDB compactor\n→ tuples/*.parquet", fillcolor="#ffffff"];
+    reader -> extract -> filt -> agg -> compact;
+  }
+  rej [label="rejected pairs\n(counted per reason)", shape=box, style="dashed,rounded", fillcolor="#ffffff", fontsize=9];
+  filt -> rej [style=dashed];
+  bc_fq -> reader; tg_fq -> reader;
+
+  // S2
+  subgraph cluster_s2 {
+    label="S2  barcode clustering   (barcodes.py, DuckDB out-of-core)"; labeljust=l;
+    style="rounded,filled"; fillcolor="#f0fff4"; color="#38a169"; fontname="Helvetica-Bold"; fontsize=11;
+    census [label="barcode census:\nreads + quality mask per barcode", fillcolor="#ffffff"];
+    heavy  [label="heavy barcodes (reads ≥ --barcode_ratio)\n= possible parents", fillcolor="#ffffff"];
+    match  [label="pigeonhole seed join + quality-aware\nHamming / Levenshtein (--barcode_dist, --barcode_max_lowq,\n--barcode_indel);  parent ≥ --barcode_ratio × child", fillcolor="#ffffff"];
+    jump   [label="pointer jumping: parent chains → cluster centre\nunmatched light barcodes < --min_barcode_reads dropped", fillcolor="#ffffff"];
+    census -> heavy -> match -> jump;
+  }
+  compact -> census;
+
+  // S3
+  s3 [label="S3  shards   (shards.py)\nbarcode → centre;  merge identical (centre, target) rows;\nHive-partition by hash(centre) into --shards shards", fillcolor="#fefcbf", color="#d69e2e"];
+  jump -> s3;
+
+  // S4
+  s4 [label="S4  target clustering   (targets.py · distance.py)\none process per shard; within each barcode cluster:\nquality-aware banded edit distance (--target_dist, --target_max_lowq,\n--target_max_indel); parent ≥ --target_ratio × child\n→ <out>.meta/target_pairs.tsv", fillcolor="#faf5ff", color="#805ad5"];
+  s3 -> s4;
+
+  // S5
+  subgraph cluster_s5 {
+    label="S5  resolve   (resolve.py · stats.py)      --resolve_only re-runs this step"; labeljust=l;
+    style="rounded,filled"; fillcolor="#fff5f5"; color="#e53e3e"; fontname="Helvetica-Bold"; fontsize=11;
+    top    [label="top target per barcode", fillcolor="#ffffff"];
+    status [label="status:  unique · resolved  (kept)\nlow_coverage: top < --min_pair_reads  (dropped)\nambiguous: purity < --min_purity  (dropped)", fillcolor="#ffffff"];
+    top -> status;
+  }
+  s4 -> top;
+
+  // outputs
+  out1 [label="<out>.barcode_target.details.tsv\none barcode → ONE target", shape=note, fillcolor="#c6f6d5"];
+  out2 [label="<out>.stats.tsv", shape=note, fillcolor="#c6f6d5"];
+  out3 [label="optional: <out>.barcode_map.tsv,\n<out>_barcode.fastq / <out>_target.fastq", shape=note, fillcolor="#edf2f7"];
+  { rank=same; out1; out2; out3; }
+  status -> out1; status -> out2;
+  jump -> out3 [style=dotted, label=" --barcode_map"];
+  s4 -> out3 [style=dotted, label=" --fastq"];
+}
