@@ -223,7 +223,10 @@ All options are long options (`--barcode_read`, `--threads`, ...); there are no 
     Target assignment (S5):
     --min_pair_reads              min reads of the (barcode, top target) pair, default: 2
     --min_purity                  min fraction of the barcode's purity reads on its top target, default: 0.8
-    --min_purity_reads            purity counts only the targets with >= X reads, default: 1 (all)
+    --min_purity_reads            hard cut-off: purity counts only the targets with >= X reads (1 = all);
+                                  default: not set = noise targets found per barcode (see Target assignment)
+    --noise_alpha                 without --min_purity_reads: level of the beta-binomial noise test, default: 0.01
+    --noise_nb_size               without --min_purity_reads: negative-binomial size r of the read counts, default: 10
 
     Run control:
     --resolve_only                skip S1-S4, re-run S5 on the existing <out>.meta/ files
@@ -556,10 +559,32 @@ barcode a status:
 | low_coverage | the top target has < `--min_pair_reads` reads | no |
 
 * purity = top target reads / purity reads. Purity reads = the barcode's reads minus the reads of
-  its other targets with < `--min_purity_reads` reads (after target clustering; the top target
-  always counts).
-* `--min_purity_reads 1` (default): all of the barcode's reads. `--min_purity_reads 2`: 1-read
-  targets, mostly noise, do not lower the purity.
+  its noise targets (after target clustering; the top target is never noise). Noise targets are
+  background reads: template switching, chimeras, index hopping.
+* `--min_purity_reads X` (hard cut-off): noise = the other targets with < X reads.
+  `--min_purity_reads 1`: all of the barcode's reads count. `--min_purity_reads 2`: 1-read targets
+  do not lower the purity.
+* `--min_purity_reads` not set (default): noise is decided per barcode, from its target read counts
+  sorted high -> low (c1 >= c2 >= ... >= cn):
+  1. 2-means on log1p(count) (exact in 1D: every cut is tried) splits the targets into signal
+     (c1..ck) and noise (ck+1..cn). log1p compresses the low counts, where 2 vs 1 is mostly
+     counting noise, so the cut goes to the large gaps.
+  2. beta-binomial test: if ck and the m noise targets had the same mean, with negative-binomial
+     read counts of size r (`--noise_nb_size`; PCR copies make reads overdispersed, variance =
+     mu + mu^2 / r), then given T = ck + noise reads, ck ~ BetaBinomial(T, r, m x r). The cut is
+     real when P(X >= ck) < `--noise_alpha`. At low counts the test acts like a Poisson test, at
+     high counts like a ratio test.
+  3. real cut: the noise reads do not count; otherwise (signal and noise cannot be told apart)
+     all reads count.
+
+  | target reads | cut | purity |
+  | - | - | - |
+  | 30, 22, 10, 2, 2, 2, 2, 1 x 7 | real (10 vs noise) | 30 / 62 = 0.48 |
+  | 879, 453, 112, 8, 7, 6, 6, 6, 2, 2, 2, 1 | real (112 vs noise) | 879 / 1444 = 0.61 |
+  | 2, 1 x 14 | not real | 2 / 16 = 0.12 |
+
+  Each distinct count pattern (e.g. `2,1,1`) is solved once, so the cost is small next to S4.
+  `reads_purity_noise` / `num_barcodes_purity_noise` in the stats file report what was left out.
 * `num_final_barcodes` = unique + resolved barcodes.
 
 <br>
@@ -570,7 +595,8 @@ barcode a status:
   `shards.done`); with `--resume`, finished steps are skipped. Use it with `--keep_tmp` or after a
   crash (the work directory is deleted only at the end of S4).
 * `--resolve_only`: re-runs only S5 on `<prefix>.meta/`, e.g. to try other `--min_pair_reads`,
-  `--min_purity` or `--min_purity_reads` values in minutes instead of hours.
+  `--min_purity`, `--min_purity_reads`, `--noise_alpha` or `--noise_nb_size` values in minutes
+  instead of hours.
 * `--no_resolve`: stops after S4.
 * `--max_reads N`: a quick pilot run on the first N read pairs, to check the extraction settings and
   the reject reasons in the stats file before the full run.
@@ -593,7 +619,7 @@ The tests write to the system temp directory; set `TMPDIR` to put them elsewhere
 | `test_s1_ingest.py` | FASTQ reader, read parsing and reject order, part files, compaction, step S1 |
 | `test_s2_s3_barcodes_shards.py` | barcode clustering (S2) and sharding (S3) |
 | `test_s4_targets.py` | edit distance, target clustering within a barcode, step S4 |
-| `test_s5_resolve.py` | one target per barcode, output columns, stats file by step, `--min_purity_reads` |
+| `test_s5_resolve.py` | one target per barcode, output columns, stats file by step, `--min_purity_reads`, noise targets (2-means + beta-binomial) |
 | `test_long_targets_rc.py` | targets longer than 256 bp (`--target_max_len`), `--do_rc` |
 | `test_all_steps.py` | all steps on synthetic data (`pos none` and `flank pos` scenarios) |
 
