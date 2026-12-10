@@ -96,8 +96,14 @@ def parse_args(argv = None):
     g = ap.add_argument_group("pairing resolution")
     g.add_argument("--min_pair_reads",        type = int,   default = 2,    help = "the min reads supporting the (barcode, target) pair")
     g.add_argument("--min_purity",            type = float, default = 0.8,  help = "the min fraction of a barcode's reads supporting its top target")
-    g.add_argument("--min_purity_reads",      type = int,   default = 1,    help = "purity counts only the targets with >= X reads after clustering"
-                                                                                   "purity = top target reads / reads of those targets. ")
+    g.add_argument("--min_purity_reads",      type = int,   default = None, help = "hard cut-off: purity counts only the targets with >= X reads after clustering, "
+                                                                                   "purity = top target reads / reads of those targets (1 = all reads). "
+                                                                                   "Not set (default): noise targets are found per barcode by a 2-means cut on "
+                                                                                   "log1p counts, kept only if a beta-binomial test passes (--noise_alpha, --noise_nb_size)")
+    g.add_argument("--noise_alpha",           type = float, default = 0.01, help = "without --min_purity_reads: significance level of the beta-binomial test that the "
+                                                                                   "smallest signal target is above the noise targets")
+    g.add_argument("--noise_nb_size",         type = float, default = 10.0, help = "without --min_purity_reads: negative-binomial size r of the read counts per target "
+                                                                                   "(PCR overdispersion, variance = mu + mu^2/r; smaller = stricter, large = Poisson)")
     
     g.add_argument("--db",                                  default = "",   help = "DuckDB file to keep (default: in-memory, spills to <out>.duckdb.tmp)")
     g.add_argument("--resolve_only",          action = "store_true",        help = "skip S1-S4, re-run S5 on the existing <out>.meta/ files")
@@ -132,6 +138,24 @@ def parse_args(argv = None):
 
 # ---- validation ------------------------------------------------------------
 
+def resolve_option_errors(args):
+    """
+    Problems in the S5 options (checked for a full run and for --resolve_only).
+    Parameters:
+            -- args: argparse.Namespace: min_purity_reads, noise_alpha, noise_nb_size
+    Returns:
+            -- list[str]: error messages (empty when the options are valid)
+    """
+    errors = []
+    if args.min_purity_reads is not None and args.min_purity_reads < 1:
+        errors.append("--min_purity_reads must be >= 1")
+    if not 0 < args.noise_alpha < 1:
+        errors.append("--noise_alpha must be > 0 and < 1")
+    if args.noise_nb_size <= 0:
+        errors.append("--noise_nb_size must be > 0")
+    return errors
+
+
 def validate_args(args):
     """
     Check the inputs and the extraction options before any work starts.
@@ -155,8 +179,7 @@ def validate_args(args):
             errors += validate_spec(spec_from_args(args, role, True))
         except ValueError as e:
             errors.append(f"--{role}_allowed_lens: {e}")
-    if args.min_purity_reads < 1:
-        errors.append("--min_purity_reads must be >= 1")
+    errors += resolve_option_errors(args)
     if errors:
         raise SystemExit("ERROR:\n  " + "\n  ".join(errors))
     # step3 : flank method without a length filter can produce very short barcodes (S2 seeds)
@@ -239,6 +262,9 @@ def main(argv=None):
     threads = max(1, args.threads)
     # step2 : --resolve_only: S5 only
     if args.resolve_only:
+        errors = resolve_option_errors(args)
+        if errors:
+            raise SystemExit("ERROR:\n  " + "\n  ".join(errors))
         log(f"command written to {write_cmd_log(args, argv)}")
         from .resolve import resolve_pairs
         resolve_pairs(args, threads)
