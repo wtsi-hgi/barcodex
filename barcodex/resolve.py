@@ -21,6 +21,7 @@ import os
 import shutil
 
 from .common import log, log_sub, meta_path, sql_str
+from .purity import pattern_noise_file
 from .stats import collect_stats, write_stats
 
 PAIR_COLUMNS = ("{'barcode':'VARCHAR', 'barcode_reads':'BIGINT', 'target_rank':'INTEGER', "
@@ -48,6 +49,63 @@ def pairs_csv(src):
 
 # ---- steps -----------------------------------------------------------------
 
+def build_noise_table(con, args):
+    """
+    Without --min_purity_reads: the noise reads of every multi-target barcode (purity.py: 2-means
+    cut on log1p counts + beta-binomial test).  Each DISTINCT count pattern is solved once in
+    Python; the patterns with noise go through a temporary TSV back into DuckDB.
+    Creates table bc_noise (bk, noise_reads), one row per barcode whose noise is removed.
+    Parameters:
+            -- con: duckdb connection with table pairs
+            -- args: argparse.Namespace: out, noise_alpha, noise_nb_size
+    Returns:
+            -- None: nothing; creates the table
+    """
+    # step1 : count pattern 'c1,c2,...' (high -> low) of every barcode with more than one target
+    log_sub(f"finding noise targets (2-means on log1p counts, beta-binomial test: "
+            f"--noise_alpha {args.noise_alpha:g}, --noise_nb_size {args.noise_nb_size:g})")
+    con.execute("""
+        CREATE OR REPLACE TABLE bc_pattern AS
+        SELECT bk, string_agg(target_reads::VARCHAR, ',' ORDER BY target_reads DESC) AS pattern
+        FROM pairs
+        GROUP BY bk
+        HAVING COUNT(*) > 1
+    """)
+
+    # step2 : solve the distinct patterns in Python (streamed in batches) -> TSV
+    path = args.out + ".purity_noise.tmp.tsv"
+    result = con.execute("SELECT DISTINCT pattern FROM bc_pattern")
+
+    def patterns():
+        """Yield the distinct patterns, fetched in batches."""
+        while True:
+            rows = result.fetchmany(100000)
+            if not rows:
+                return
+            for (pattern,) in rows:
+                yield pattern
+
+    n_patterns, n_noisy = pattern_noise_file(patterns(), path, args.noise_alpha, args.noise_nb_size)
+
+    # step3 : pattern -> noise reads, joined back to the barcodes
+    if n_noisy:
+        con.execute(f"""
+            CREATE OR REPLACE TABLE bc_noise AS
+            SELECT b.bk AS bk, n.noise_reads AS noise_reads
+            FROM bc_pattern b
+            JOIN read_csv({sql_str(path)}, delim='\t', header=false, quote='', escape='',
+                          columns={{'pattern': 'VARCHAR', 'noise_reads': 'BIGINT'}}) n
+              USING (pattern)
+        """)
+    else:
+        con.execute("CREATE OR REPLACE TABLE bc_noise (bk UHUGEINT, noise_reads BIGINT)")
+    con.execute("DROP TABLE bc_pattern")
+    os.remove(path)
+    n_barcodes = con.execute("SELECT COUNT(*) FROM bc_noise").fetchone()[0]
+    log_sub(f"{n_patterns} distinct count patterns, {n_noisy} with a real noise cut; "
+            f"noise removed from {n_barcodes} barcodes")
+
+
 def assign_targets(con, args, barcode_meta):
     """
     Choose ONE target per barcode (the one with the most reads) and give every barcode a status:
@@ -56,12 +114,16 @@ def assign_targets(con, args, barcode_meta):
       resolved    : barcode had several targets, top one passed both filters
       unique      : barcode had a single target
     Purity = top target reads / purity reads, where purity reads = the barcode's reads minus the
-    reads of its other targets with < min_purity_reads reads (after target clustering).  With
-    --min_purity_reads 1 nothing is subtracted (purity = top target reads / barcode reads); with
-    2, 1-read targets (mostly noise) no longer lower the purity.
-    Creates tables target_ids, barcode_assign and final (status unique / resolved).
+    reads of its noise targets (after target clustering; the top target is never noise):
+      --min_purity_reads X : noise = the other targets with < X reads (hard cut-off).  X = 1
+                             subtracts nothing (purity = top target reads / barcode reads).
+      not set (default)    : noise = the targets below the barcode's 2-means cut, when the cut
+                             passes the beta-binomial test (build_noise_table); otherwise nothing.
+    Creates tables target_ids, barcode_assign (with noise_reads) and final (status unique /
+    resolved).
     Parameters:
-            -- con: duckdb connection with tables pairs, tseq
+            -- con: duckdb connection with tables pairs, tseq (and bc_noise without
+               --min_purity_reads)
             -- args: argparse.Namespace: min_pair_reads, min_purity, min_purity_reads
             -- barcode_meta: str: <out>.meta/barcode_clusters.parquet
     Returns:
@@ -89,8 +151,20 @@ def assign_targets(con, args, barcode_meta):
         FROM pairs p JOIN target_ids i ON p.tk = i.tk
     """)
 
-    # step3 : ONE target per barcode and its status
+    # step3 : ONE target per barcode, its noise reads and its status
     #   GROUP BY + arg_min (most reads, then smallest target_id) instead of a window over all pairs
+    #      |----   substep noise reads: hard cut-off (--min_purity_reads) or the bc_noise table
+    mpr = args.min_purity_reads
+    if mpr is None:
+        low_col = "0 AS low_reads"
+        noise_sql = "COALESCE(n.noise_reads, 0)"
+        noise_join = "LEFT JOIN bc_noise n USING (bk)"
+    else:
+        # reads of the targets below --min_purity_reads (the top one is added back)
+        low_col = (f"COALESCE(SUM(pair_reads) FILTER (WHERE pair_reads < {int(mpr)}), 0) "
+                   "AS low_reads")
+        noise_sql = f"low_reads - CASE WHEN pair_reads < {int(mpr)} THEN pair_reads ELSE 0 END"
+        noise_join = ""
     log_sub("choosing one target per barcode")
     con.execute("""
         CREATE OR REPLACE TABLE barcode_assign AS
@@ -102,24 +176,27 @@ def assign_targets(con, args, barcode_meta):
                    MAX(pair_reads)                      AS pair_reads,
                    MAX(barcode_reads)                   AS barcode_reads,
                    COUNT(*)                             AS n_targets,
-                   -- reads of the targets below --min_purity_reads (the top one is added back)
-                   COALESCE(SUM(pair_reads) FILTER (WHERE pair_reads < {mpr}), 0) AS low_reads
-            FROM bt GROUP BY bk)
+                   {low_col}
+            FROM bt GROUP BY bk),
+        s AS (
+            SELECT r.*, {noise_sql} AS noise_reads
+            FROM r {noise_join})
         SELECT bk, top.target_id AS target_id, top.tk AS tk,
                pair_reads, barcode_reads, top.n_variants AS n_variants,
                top.first_cov AS first_cov, top.second_cov AS second_cov,
-               n_targets,
+               n_targets, noise_reads,
                CASE WHEN pair_reads < {mp} THEN 'low_coverage'
-                    WHEN pair_reads * 1.0 / (barcode_reads - low_reads
-                         + CASE WHEN pair_reads < {mpr} THEN pair_reads ELSE 0 END) < {pur!r}
+                    WHEN pair_reads * 1.0 / (barcode_reads - noise_reads) < {pur!r}
                          THEN 'ambiguous'
                     WHEN n_targets > 1 THEN 'resolved'
                     ELSE 'unique' END AS status
-        FROM r
+        FROM s
     """.format(mp=int(args.min_pair_reads), pur=float(args.min_purity),
-               mpr=int(args.min_purity_reads)))
+               low_col=low_col, noise_sql=noise_sql, noise_join=noise_join))
     con.execute("DROP VIEW bt")
     con.execute("DROP TABLE target_ids")
+    if mpr is None:
+        con.execute("DROP TABLE bc_noise")
     #      |----   substep report the number of barcodes per status
     status_counts = con.execute(
         "SELECT status, COUNT(*) "
@@ -215,7 +292,7 @@ def resolve_pairs(args, threads):
     the barcode's reads (status 'unique' or 'resolved').
     Parameters:
             -- args: argparse.Namespace: out, db, mem_gb, min_pair_reads, min_purity,
-               min_purity_reads, clean_meta
+               min_purity_reads, noise_alpha, noise_nb_size, clean_meta
             -- threads: int: DuckDB threads
     Returns:
             -- None: nothing; results are files
@@ -268,7 +345,10 @@ def resolve_pairs(args, threads):
         FROM pairs GROUP BY tk
     """)
 
-    # step4 : one target per barcode (tables barcode_assign, final) and the statistics
+    # step4 : noise targets (without --min_purity_reads), one target per barcode (tables
+    #         barcode_assign, final) and the statistics
+    if args.min_purity_reads is None:
+        build_noise_table(con, args)
     assign_targets(con, args, barcode_meta)
     stats = collect_stats(con, raw_stats, ingest_stats, args)
     con.execute("DROP TABLE pairs")
