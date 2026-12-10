@@ -182,12 +182,13 @@ def assignment_stats(con, args):
     Step 5: one target per barcode: multi-target barcodes and the barcodes / reads per status.
     Parameters:
             -- con: duckdb connection with table barcode_assign
-            -- args: argparse.Namespace: min_pair_reads, min_purity, min_purity_reads
+            -- args: argparse.Namespace: min_pair_reads, min_purity, min_purity_reads,
+               noise_alpha, noise_nb_size
     Returns:
             -- list[Stat]: rows
     """
     (n_multi, reads_multi, n_resolved, reads_resolved, n_ambiguous, reads_ambiguous,
-     n_low, reads_low) = con.execute("""
+     n_low, reads_low, n_noise, reads_noise) = con.execute("""
         SELECT COUNT(*) FILTER (WHERE n_targets > 1),
                COALESCE(SUM(barcode_reads) FILTER (WHERE n_targets > 1), 0),
                COUNT(*) FILTER (WHERE status = 'resolved'),
@@ -195,14 +196,22 @@ def assignment_stats(con, args):
                COUNT(*) FILTER (WHERE status = 'ambiguous'),
                COALESCE(SUM(barcode_reads) FILTER (WHERE status = 'ambiguous'), 0),
                COUNT(*) FILTER (WHERE status = 'low_coverage'),
-               COALESCE(SUM(barcode_reads) FILTER (WHERE status = 'low_coverage'), 0)
+               COALESCE(SUM(barcode_reads) FILTER (WHERE status = 'low_coverage'), 0),
+               COUNT(*) FILTER (WHERE noise_reads > 0),
+               COALESCE(SUM(noise_reads), 0)
         FROM barcode_assign""").fetchone()
     step = "5_target_assignment"
     mp, pur, mpr = args.min_pair_reads, args.min_purity, args.min_purity_reads
-    if mpr > 1:
-        of = (f"the barcode's reads, not counting its other targets with < {mpr} reads "
-              "(--min_purity_reads)")
+    if mpr is None:
+        noise = (f"targets below the barcode's 2-means cut on log1p counts, when the cut passes a "
+                 f"beta-binomial test (--noise_alpha {args.noise_alpha:g}, "
+                 f"--noise_nb_size {args.noise_nb_size:g})")
+        of = f"the barcode's reads, not counting its noise targets ({noise})"
+    elif mpr > 1:
+        noise = f"other targets with < {mpr} reads (--min_purity_reads)"
+        of = f"the barcode's reads, not counting its {noise}"
     else:
+        noise = "none (--min_purity_reads 1)"
         of = "the barcode's reads"
     resolved = (f"multi-target barcodes resolved to ONE target: their top target has >= {mp} reads "
                 f"(--min_pair_reads) and >= {pur:g} of {of} (--min_purity); kept with "
@@ -217,6 +226,10 @@ def assignment_stats(con, args):
              "reads of barcodes with more than one target after target clustering", True),
         Stat(step, "num_barcodes_multi_targets", n_multi,
              "barcodes with more than one target after target clustering"),
+        Stat(step, "reads_purity_noise", reads_noise,
+             f"reads of noise targets left out of the purity: {noise}", True),
+        Stat(step, "num_barcodes_purity_noise", n_noise,
+             "barcodes with noise targets left out of the purity"),
         Stat(step, "reads_barcodes_resolved", reads_resolved,
              "all reads of the resolved barcodes (only the top target's reads are kept)", True),
         Stat(step, "num_barcodes_resolved", n_resolved, resolved),
