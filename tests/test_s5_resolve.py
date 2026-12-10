@@ -10,6 +10,7 @@ import duckdb
 
 from helpers import TempDirTestCase, make_args, read_tsv
 from barcodex.common import meta_path
+from barcodex.purity import beta_binomial_tail_below, noise_reads, two_means_cut
 from barcodex.resolve import resolve_pairs
 from barcodex.stats import number
 
@@ -205,6 +206,91 @@ class TestMinPurityReads(TempDirTestCase):
     def test_top_target_always_counts(self):
         barcodes, _ = self.final(3)
         self.assertEqual(barcodes, ["BC_NOISY", "BC_TOP2", "BC_TWO"])
+
+
+class TestPurityNoise(unittest.TestCase):
+    """purity.py: 2-means cut on log1p counts and the beta-binomial test (alpha 0.01, r 10)."""
+
+    D1 = [30, 22, 10, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1]
+    D2 = [879, 453, 112, 8, 7, 6, 6, 6, 2, 2, 2, 1]
+    D3 = [2] + [1] * 14
+
+    def test_two_means_cut(self):
+        self.assertEqual(two_means_cut(self.D1), 3)
+        self.assertEqual(two_means_cut(self.D2), 3)
+        self.assertEqual(two_means_cut(self.D3), 1)
+        self.assertEqual(two_means_cut([3, 3, 3]), 0)          # all equal: no split
+
+    def test_separable_noise_removed(self):
+        self.assertEqual(noise_reads(self.D1, 0.01, 10), 15)   # 2 x 4 + 1 x 7
+        self.assertEqual(noise_reads(self.D2, 0.01, 10), 40)   # 8 and below
+
+    def test_not_separable_nothing_removed(self):
+        self.assertEqual(noise_reads(self.D3, 0.01, 10), 0)
+        self.assertEqual(noise_reads([2] + [1] * 23, 0.01, 10), 0)
+        self.assertEqual(noise_reads([2, 1], 0.01, 10), 0)
+        self.assertEqual(noise_reads([6, 4], 0.01, 10), 0)
+        self.assertEqual(noise_reads([10], 0.01, 10), 0)       # single target
+
+    def test_overdispersion_is_stricter(self):
+        # 50 vs 10: real for a large r (near Poisson), not for strong overdispersion
+        self.assertEqual(noise_reads([50, 10], 0.01, 1000), 10)
+        self.assertEqual(noise_reads([50, 10], 0.01, 2), 0)
+
+    def test_tail_matches_exact_sum(self):
+        # BetaBinomial(5, 1, 1) is uniform on 0..5: P(X >= 5) = 1/6, P(X >= 4) = 1/3
+        self.assertTrue(beta_binomial_tail_below(5, 5, 1.0, 1.0, 0.17))
+        self.assertFalse(beta_binomial_tail_below(5, 5, 1.0, 1.0, 0.16))
+        self.assertTrue(beta_binomial_tail_below(4, 5, 1.0, 1.0, 0.34))
+        self.assertFalse(beta_binomial_tail_below(4, 5, 1.0, 1.0, 0.33))
+
+
+class TestNoisePurity(TempDirTestCase):
+    """S5 without --min_purity_reads (default): noise targets from the 2-means + test."""
+
+    PAIRS = {
+        # cut 8 | 1,1,1,1 is real: 8 / 8 = 1.0 -> resolved (0.67 with all reads)
+        "BC_NOISY": (12, [("TGT_A", 8), ("TGT_B", 1), ("TGT_C", 1), ("TGT_D", 1),
+                          ("TGT_E", 1)]),
+        # 2 + 23 singletons: no real cut, 2 / 25 -> ambiguous (2 / 2 with --min_purity_reads 2)
+        "BC_SPARSE": (25, [("TGT_A", 2)] + [("TGT_N%02d" % i, 1) for i in range(23)]),
+        # 6 vs 4: no real cut, 6 / 10 -> ambiguous
+        "BC_AMBIG": (10, [("TGT_B", 6), ("TGT_C", 4)]),
+    }
+
+    def run_s5(self, name, **options):
+        """Final barcodes and stats for one set of S5 options (--min_purity 0.8)."""
+        args = make_args(os.path.join(self.tmp, name, "out"), **options)
+        os.makedirs(os.path.dirname(args.out))
+        write_meta(args, pairs=self.PAIRS)
+        resolve_pairs(args, 1)
+        rows = read_tsv(args.out + ".barcode_target.details.tsv")
+        stats = {r["stat"]: r for r in read_tsv(args.out + ".stats.tsv")}
+        self.assertFalse(os.path.exists(args.out + ".purity_noise.tmp.tsv"))
+        return sorted(r["barcode"] for r in rows), stats
+
+    def test_default_is_noise_test(self):
+        args = make_args(os.path.join(self.tmp, "x"))
+        self.assertIsNone(args.min_purity_reads)
+
+    def test_noise_removed_only_when_separable(self):
+        barcodes, stats = self.run_s5("noise")
+        self.assertEqual(barcodes, ["BC_NOISY"])
+        self.assertEqual(stats["num_barcodes_purity_noise"]["count"], "1")
+        self.assertEqual(stats["reads_purity_noise"]["count"], "4")
+        self.assertIn("beta-binomial", stats["num_barcodes_resolved"]["description"])
+
+    def test_hard_cutoff_still_available(self):
+        barcodes, stats = self.run_s5("mpr2", min_purity_reads=2)
+        self.assertEqual(barcodes, ["BC_NOISY", "BC_SPARSE"])
+        self.assertEqual(stats["reads_purity_noise"]["count"], "27")
+        self.assertIn("--min_purity_reads", stats["num_barcodes_resolved"]["description"])
+
+    def test_nothing_separable(self):
+        # a tiny alpha: no cut is real, every read counts
+        barcodes, stats = self.run_s5("strict", noise_alpha=1e-12)
+        self.assertEqual(barcodes, [])
+        self.assertEqual(stats["num_barcodes_purity_noise"]["count"], "0")
 
 
 if __name__ == "__main__":
